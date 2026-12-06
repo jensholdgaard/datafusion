@@ -313,10 +313,10 @@ impl AsyncFileReader for ParquetFileReader {
                 .fetch_metadata()
                 .await
                 .map_err(|e| {
-                    ParquetError::General(format!(
-                        "Failed to fetch metadata for file {}: {e}",
+                    ParquetError::External(Box::new(e.context(format!(
+                        "Failed to fetch metadata for file {}",
                         object_meta.location,
-                    ))
+                    ))))
                 })
         }
         .boxed()
@@ -363,5 +363,87 @@ impl FileMetadata for CachedParquetMetaData {
             .page_index()
             .is_some_and(|page_index| page_index.is_complete());
         HashMap::from([("page_index".to_owned(), page_index.to_string())])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion_execution::cache::default_cache::DefaultCache;
+    use object_store::memory::InMemory;
+
+    /// The first `object_store::Error` in `error`'s source chain, if any.
+    fn object_store_error<'a>(
+        error: &'a (dyn std::error::Error + 'static),
+    ) -> Option<&'a object_store::Error> {
+        let mut cause = Some(error);
+        while let Some(e) = cause {
+            if let Some(found) = e.downcast_ref::<object_store::Error>() {
+                return Some(found);
+            }
+            cause = e.source();
+        }
+        None
+    }
+
+    /// A reader from `factory` for `missing.parquet`, which the store does
+    /// not hold.
+    fn reader_for_missing_file(
+        factory: &dyn ParquetFileReaderFactory,
+    ) -> Box<dyn AsyncFileReader + Send> {
+        let file = PartitionedFile::new("missing.parquet", 1024);
+        factory
+            .create_reader(0, file, None, &ExecutionPlanMetricsSet::new())
+            .unwrap()
+    }
+
+    /// A failed metadata fetch keeps the object store error in its source
+    /// chain, as a failed byte-range read does, so a caller can tell why it
+    /// failed: an unreachable store from a missing object or a corrupt
+    /// footer. This holds for both reader factories; the cached one
+    /// fetches on a cache miss.
+    #[tokio::test]
+    async fn metadata_fetch_error_keeps_the_object_store_error() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
+        let factories: [(&str, Box<dyn ParquetFileReaderFactory>); 2] = [
+            (
+                "default",
+                Box::new(DefaultParquetFileReaderFactory::new(Arc::clone(&store))),
+            ),
+            (
+                "cached",
+                Box::new(CachedParquetFileReaderFactory::new(
+                    Arc::clone(&store),
+                    cache,
+                )),
+            ),
+        ];
+
+        for (name, factory) in factories {
+            let mut reader = reader_for_missing_file(factory.as_ref());
+
+            let metadata = reader.get_metadata(None).await.unwrap_err();
+            assert!(
+                metadata.to_string().contains("missing.parquet"),
+                "{name}: the message names the file: {metadata}"
+            );
+            assert!(
+                matches!(
+                    object_store_error(&metadata),
+                    Some(object_store::Error::NotFound { .. })
+                ),
+                "{name}: no object store error in the chain of {metadata:?}"
+            );
+
+            let bytes = reader.get_bytes(0..8).await.unwrap_err();
+            assert!(
+                matches!(
+                    object_store_error(&bytes),
+                    Some(object_store::Error::NotFound { .. })
+                ),
+                "{name}: a byte-range read keeps it too: {bytes:?}"
+            );
+        }
     }
 }
